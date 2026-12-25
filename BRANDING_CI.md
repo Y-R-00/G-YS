@@ -1,30 +1,35 @@
-# G-YS branding release workflow
+# G-YS branding and release workflow
 
-The `Build, sign, and release G-YS APK` workflow runs on pushes to `main` or
-`master`, and can also be started with `workflow_dispatch`. It follows the
-repository's release build: `cargo entiny setup --ci`, external-engine host
-preparation with `cargo entiny prepare-host --apply --fetch`, then
-`:TMessagesProj_App:assembleRelease` from `worktree/`. It does not use
-`cargo entiny build-apk`, which requires a separately seeded `out/b/` staging
-checkout that GitHub Actions does not create.
+The workflow runs on pushes to `main` or `master` and through
+`workflow_dispatch`. It explicitly accepts Android SDK licenses with
+`sdkmanager` before installing the required SDK packages; it does not depend on
+the interactive `setup-android` license step.
 
-Add these GitHub Actions repository secrets before enabling the release workflow:
+Configure these Actions repository secrets:
 
 | Secret | Purpose |
 | --- | --- |
 | `KEYSTORE_BASE64` | Base64-encoded Android signing keystore |
-| `RELEASE_KEY_ALIAS` | Alias of the release key in the keystore |
+| `RELEASE_KEY_ALIAS` | Signing key alias; expected value is `my-key` |
 | `RELEASE_STORE_PASSWORD` | Keystore password |
 | `RELEASE_KEY_PASSWORD` | Private-key password |
-| `GOOGLE_SERVICES_JSON` | Google Services configuration required by the existing Android release build |
-| `API_ID` | Optional; not read by the current build pipeline |
-| `API_HASH` | Optional; not read by the current build pipeline |
+| `API_ID` | Telegram API application ID, forwarded as `API_ID` and `TELEGRAM_APP_ID` |
+| `API_HASH` | Telegram API application hash, forwarded as `API_HASH` and `TELEGRAM_APP_HASH` |
+| `GOOGLE_SERVICES_JSON` | Google Services configuration required by this repository's Android release build |
 
-`API_ID` and `API_HASH` are not consumed by the inspected `cargo entiny`,
-Gradle, or current Android release workflow, so they are not required by this
-pipeline. Add them only if application build code is changed to read them.
+The workflow checks these values without printing them and validates the
+keystore alias before signing. GitHub does not expose secret values for
+inspection, so missing secrets are reported by the workflow at runtime.
 
-`tools/rebrand.py` can be run after `cargo entiny setup` to reapply the display
-name, launcher icon, and green palette to `src/` templates and the generated
-`worktree/`. It downloads the configured icon over HTTPS, verifies it with
-ImageMagick, preserves adaptive-icon XML definitions, and may be run repeatedly.
+Build steps follow this repository's documented CI path: clone
+`entinyGram/engine` into `engine/`, run `cargo entiny setup --ci`, prepare the
+external host with `cargo entiny prepare-host --apply --fetch`, then run
+`:TMessagesProj_App:assembleRelease` from `worktree/`. The wrapper command
+`cargo entiny build-apk --abi arm64-v8a` is not used in CI because it requires
+a pre-seeded `out/b/` staging checkout that this workflow does not create.
+
+`.github/scripts/rebrand.py` safely updates user-facing names, the requested
+blue accent values, launcher/adaptive icon PNG density variants, and source
+templates. It runs after setup and again after host preparation; the second
+pass covers resources added by the external host overlay. Adaptive icon XML is
+preserved and validated.

@@ -30,16 +30,6 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v4
-        with:
-          accept-android-sdk-licenses: true
-          packages: |
-            platforms;android-36
-            build-tools;36.0.0
-            ndk;27.2.12479018
-            cmake;3.31.6
-
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -48,7 +38,72 @@ jobs:
       - name: Install build and rebranding tools
         run: |
           sudo apt-get update
-          sudo apt-get install --yes stgit ninja-build imagemagick python3 curl unzip
+          sudo apt-get install --yes stgit ninja-build imagemagick python3 git curl unzip
+          curl -fsSL https://bun.sh/install | bash
+          echo "$HOME/.bun/bin" >> "$GITHUB_PATH"
+
+      - name: Install Android SDK and accept licenses non-interactively
+        shell: bash
+        run: |
+          set -euo pipefail
+          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          export ANDROID_SDK_ROOT="$ANDROID_HOME"
+          mkdir -p "$ANDROID_HOME"
+          SDKMGR="$(find "$ANDROID_HOME" /usr/local/lib/android/sdk \
+            -path '*/cmdline-tools/*/bin/sdkmanager' -type f 2>/dev/null | sort -V | tail -n 1)"
+          if [ -z "$SDKMGR" ]; then
+            mkdir -p "$ANDROID_HOME/cmdline-tools/latest"
+            curl -fsSL \
+              https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip \
+              -o "$RUNNER_TEMP/cmdline.zip"
+            mkdir -p "$RUNNER_TEMP/cmdline-unzipped"
+            unzip -q "$RUNNER_TEMP/cmdline.zip" -d "$RUNNER_TEMP/cmdline-unzipped"
+            test -x "$RUNNER_TEMP/cmdline-unzipped/cmdline-tools/bin/sdkmanager" || {
+              echo "::error::Downloaded Android command-line tools do not contain sdkmanager"
+              exit 1
+            }
+            cp -R "$RUNNER_TEMP/cmdline-unzipped/cmdline-tools/." \
+              "$ANDROID_HOME/cmdline-tools/latest/"
+            SDKMGR="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          fi
+          test -x "$SDKMGR" || {
+            echo "::error::Android sdkmanager is missing or not executable"
+            exit 1
+          }
+          for attempt in 1 2 3 4 5; do
+            set +e
+            yes | "$SDKMGR" --sdk_root="$ANDROID_HOME" --licenses >/dev/null 2>&1
+            sdk_status=${PIPESTATUS[1]}
+            set -e
+            if [ "$sdk_status" -ne 0 ]; then
+              echo "::warning::License acceptance attempt $attempt returned $sdk_status; retrying"
+            fi
+          done
+          install_packages() {
+            local status
+            set +e
+            yes | "$SDKMGR" --sdk_root="$ANDROID_HOME" --install "$@"
+            status=${PIPESTATUS[1]}
+            set -e
+            return "$status"
+          }
+          if ! install_packages \
+            "platform-tools" "platforms;android-36" "build-tools;36.0.0" \
+            "ndk;27.2.12479018" "cmake;3.31.6"; then
+            echo "::error::Android SDK installation failed for the project's required API 36, build-tools 36.0.0, NDK 27.2.12479018, or CMake 3.31.6"
+            exit 1
+          fi
+          for package in platform-tools platforms/android-36 build-tools/36.0.0 \
+            ndk/27.2.12479018 cmake/3.31.6; do
+            if [ ! -d "$ANDROID_HOME/$package" ]; then
+              echo "::error::Expected Android SDK package missing: $ANDROID_HOME/$package"
+              exit 1
+            fi
+          done
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          echo "$ANDROID_HOME/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
 
       - name: Check required release secrets
         env:
@@ -56,6 +111,8 @@ jobs:
           RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
           RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
           RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+          API_ID: ${{ secrets.API_ID }}
+          API_HASH: ${{ secrets.API_HASH }}
           GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
         run: |
           require_secret() {
@@ -68,47 +125,52 @@ jobs:
           require_secret RELEASE_KEY_ALIAS "$RELEASE_KEY_ALIAS"
           require_secret RELEASE_STORE_PASSWORD "$RELEASE_STORE_PASSWORD"
           require_secret RELEASE_KEY_PASSWORD "$RELEASE_KEY_PASSWORD"
+          require_secret API_ID "$API_ID"
+          require_secret API_HASH "$API_HASH"
           require_secret GOOGLE_SERVICES_JSON "$GOOGLE_SERVICES_JSON"
 
-      - name: Check out the current engine main branch
-        uses: actions/checkout@v4
-        with:
-          repository: entinyGram/engine
-          ref: main
-          path: engine
-          persist-credentials: false
-          sparse-checkout-cone-mode: false
-          sparse-checkout: |
-            /Cargo.toml
-            /Cargo.lock
-            /tools/src/
-            /bridge/
-            /scanner/host/
-            /inugram/types/grants.json
-            /inugram/types/package.json
-            /exteragram/manifest/
-            /exteragram/overlay/strings/
-            /exteragram/overlay/res/drawable/inu_engine_*.xml
-            /exteragram/overlay/engine/java/de/robv/android/xposed/
-            /exteragram/overlay/src/fork/helpers/plugins/PythonEngineBridge.kt
-            /exteragram/overlay/src/fork/ui/settings/PythonGrantRow.kt
+      - name: Clone the current engine main branch
+        run: |
+          if [ ! -d engine/.git ]; then
+            git clone --depth=1 https://github.com/entinyGram/engine.git engine
+          fi
+          test -f engine/Cargo.toml || {
+            echo "::error::engine checkout is missing engine/Cargo.toml"
+            exit 1
+          }
 
       - name: Prepare Telegram Android worktree
+        env:
+          API_ID: ${{ secrets.API_ID }}
+          API_HASH: ${{ secrets.API_HASH }}
+          TELEGRAM_APP_ID: ${{ secrets.API_ID }}
+          TELEGRAM_APP_HASH: ${{ secrets.API_HASH }}
         run: |
           if [ -e worktree/.git ]; then
             echo "::error::worktree already exists; cargo entiny setup --ci requires a fresh worktree"
             exit 1
           fi
-          test -f engine/Cargo.toml || { echo "::error::Engine checkout is missing engine/Cargo.toml"; exit 1; }
-          test -f engine/inugram/types/grants.json || { echo "::error::Engine checkout is missing plugin grant definitions"; exit 1; }
+          test -f engine/inugram/types/grants.json || {
+            echo "::error::Engine checkout is missing plugin grant definitions"
+            exit 1
+          }
           cargo entiny setup --ci
-          test -d worktree/TMessagesProj/src/main/res || { echo "::error::setup did not create worktree/TMessagesProj/src/main/res"; exit 1; }
-          test -d worktree/TMessagesProj_App/src/main || { echo "::error::setup did not create the app module"; exit 1; }
+          test -d worktree/TMessagesProj/src/main/res || {
+            echo "::error::setup did not create worktree/TMessagesProj/src/main/res"
+            exit 1
+          }
+          test -d worktree/TMessagesProj_App/src/main || {
+            echo "::error::setup did not create the app module"
+            exit 1
+          }
 
       - name: Apply G-YS visual branding
         run: |
-          test -f tools/rebrand.py || { echo "::error::tools/rebrand.py is missing"; exit 1; }
-          python3 tools/rebrand.py --root "$GITHUB_WORKSPACE"
+          test -f .github/scripts/rebrand.py || {
+            echo "::error::.github/scripts/rebrand.py is missing"
+            exit 1
+          }
+          python3 .github/scripts/rebrand.py
 
       - name: Prepare Google services configuration
         env:
@@ -120,15 +182,26 @@ jobs:
           }
           for module in TMessagesProj TMessagesProj_App; do
             target="worktree/$module/google-services.json"
-            test -d "worktree/$module" || { echo "::error::Expected module directory worktree/$module"; exit 1; }
+            test -d "worktree/$module" || {
+              echo "::error::Expected module directory worktree/$module"
+              exit 1
+            }
             printf '%s' "$GOOGLE_SERVICES_JSON" > "$target"
           done
 
       - name: Prepare external engine host bridge
+        env:
+          API_ID: ${{ secrets.API_ID }}
+          API_HASH: ${{ secrets.API_HASH }}
+          TELEGRAM_APP_ID: ${{ secrets.API_ID }}
+          TELEGRAM_APP_HASH: ${{ secrets.API_HASH }}
         run: |
           cargo run --locked --manifest-path engine/Cargo.toml -- bridge trust
           cargo run --locked --manifest-path engine/Cargo.toml -- bridge check-boundary
           cargo entiny prepare-host --apply --fetch
+
+      - name: Reapply branding after host preparation
+        run: python3 .github/scripts/rebrand.py
 
       - name: Set build version
         id: version
@@ -149,23 +222,40 @@ jobs:
           INU_BUILD: ${{ steps.version.outputs.ver-code }}
           INU_BUILD_TYPE: release
           ABI_FILTERS: arm64-v8a
+          API_ID: ${{ secrets.API_ID }}
+          API_HASH: ${{ secrets.API_HASH }}
+          TELEGRAM_APP_ID: ${{ secrets.API_ID }}
+          TELEGRAM_APP_HASH: ${{ secrets.API_HASH }}
         run: |
-          test -n "$INU_BUILD" || { echo "::error::cargo entiny release-version did not provide ver-code"; exit 1; }
-          test -x ./gradlew || { echo "::error::worktree Gradle wrapper is missing or not executable"; exit 1; }
-          test -f ../src/engine/public-key.spki || { echo "::error::Engine public key source is missing"; exit 1; }
+          test -n "$INU_BUILD" || {
+            echo "::error::cargo entiny release-version did not provide ver-code"
+            exit 1
+          }
+          test -x ./gradlew || {
+            echo "::error::worktree Gradle wrapper is missing or not executable"
+            exit 1
+          }
+          test -f ../src/engine/public-key.spki || {
+            echo "::error::Engine public key source is missing"
+            exit 1
+          }
           ENGINE_PUBLIC_KEY="$(cat ../src/engine/public-key.spki)"
-          test -n "$ENGINE_PUBLIC_KEY" || { echo "::error::Engine public key is empty"; exit 1; }
+          test -n "$ENGINE_PUBLIC_KEY" || {
+            echo "::error::Engine public key is empty"
+            exit 1
+          }
           ./gradlew --no-daemon :TMessagesProj_App:assembleRelease \
             -Pinu.external.engines=true \
             -Pinu.engine.hostBuild="$COMMIT_ID" \
             -Pinu.engine.publicKey="$ENGINE_PUBLIC_KEY" \
             --console=plain
+          cargo run --locked --manifest-path ../engine/Cargo.toml -- bridge check-host-apk \
+            TMessagesProj_App/build/outputs/apk/release/app.apk
 
       - name: Locate release APK
         id: apk
         run: |
           apk="$(python3 - <<'PY'
-          import os
           from pathlib import Path
 
           root = Path("worktree")
@@ -186,7 +276,10 @@ jobs:
           print(matches[0])
           PY
           )"
-          test -f "$apk" || { echo "::error::Could not locate a produced APK"; exit 1; }
+          test -f "$apk" || {
+            echo "::error::Could not locate a produced APK"
+            exit 1
+          }
           echo "path=$apk" >> "$GITHUB_OUTPUT"
 
       - name: Align and sign release APK
@@ -196,21 +289,37 @@ jobs:
           RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
           RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
         run: |
-          build_tools="$ANDROID_HOME/build-tools/36.0.0"
-          for tool in zipalign apksigner; do
-            test -x "$build_tools/$tool" || { echo "::error::Android build tool $tool is missing"; exit 1; }
-          done
+          mapfile -t apksigners < <(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V)
+          if [ "${#apksigners[@]}" -eq 0 ]; then
+            echo "::error::No Android build-tools apksigner was installed"
+            exit 1
+          fi
+          apksigner="${apksigners[-1]}"
+          build_tools="$(dirname "$apksigner")"
+          zipalign="$build_tools/zipalign"
+          test -x "$zipalign" || {
+            echo "::error::zipalign is missing from $build_tools"
+            exit 1
+          }
           umask 077
-          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release.keystore"
-          test -s "$RUNNER_TEMP/release.keystore" || { echo "::error::Decoded keystore is empty"; exit 1; }
-          "$build_tools/zipalign" -f -p 4 "${{ steps.apk.outputs.path }}" "$RUNNER_TEMP/aligned.apk"
-          "$build_tools/apksigner" sign \
-            --ks "$RUNNER_TEMP/release.keystore" \
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$GITHUB_WORKSPACE/release.keystore"
+          test -s "$GITHUB_WORKSPACE/release.keystore" || {
+            echo "::error::Decoded keystore is empty"
+            exit 1
+          }
+          keytool -list -keystore "$GITHUB_WORKSPACE/release.keystore" \
+            -storepass "$RELEASE_STORE_PASSWORD" -alias "$RELEASE_KEY_ALIAS" >/dev/null || {
+              echo "::error::Keystore does not contain alias named by RELEASE_KEY_ALIAS (expected my-key)"
+              exit 1
+            }
+          "$zipalign" -f -p 4 "${{ steps.apk.outputs.path }}" "$RUNNER_TEMP/aligned.apk"
+          "$apksigner" sign \
+            --ks "$GITHUB_WORKSPACE/release.keystore" \
             --ks-key-alias "$RELEASE_KEY_ALIAS" \
             --ks-pass "pass:$RELEASE_STORE_PASSWORD" \
             --key-pass "pass:$RELEASE_KEY_PASSWORD" \
             --out app-release.apk "$RUNNER_TEMP/aligned.apk"
-          "$build_tools/apksigner" verify --verbose app-release.apk
+          "$apksigner" verify --verbose app-release.apk
 
       - name: Publish GitHub release
         uses: softprops/action-gh-release@v2
@@ -222,4 +331,4 @@ jobs:
 
       - name: Remove signing material
         if: always()
-        run: rm -f "$RUNNER_TEMP/release.keystore" "$RUNNER_TEMP/aligned.apk"
+        run: rm -f "$GITHUB_WORKSPACE/release.keystore" "$RUNNER_TEMP/aligned.apk"
