@@ -34,7 +34,10 @@ STRING_RE = re.compile(r"(<string\b(?P<attrs>[^>]*)>)(?P<body>.*?)</string>", re
 NAME_RE = re.compile(r"""\bname\s*=\s*(["'])(.*?)\1""")
 LABEL_RE = re.compile(r"""(\bandroid:label\s*=\s*)(["'])(.*?)(\2)""")
 DRAWABLE_RE = re.compile(
-    r"""<(?:foreground|monochrome)\b[^>]*android:drawable=["']@drawable/([A-Za-z0-9_]+)["']"""
+    r"""<foreground\b[^>]*android:drawable=["']@drawable/([A-Za-z0-9_]+)["']"""
+)
+ADAPTIVE_REFERENCE_RE = re.compile(
+    r"""android:drawable=["']@drawable/([A-Za-z0-9_]+)["']"""
 )
 SKIP = {".git", ".gradle", ".idea", ".kotlin", ".cxx", "build", "buildout", "node_modules"}
 TEXT_SUFFIXES = {".xml", ".java", ".kt", ".kts", ".gradle", ".properties", ".cpp", ".h", ".hpp"}
@@ -113,14 +116,14 @@ def text_transform(path: Path) -> bool:
                     body = APP_NAME
                 else:
                     body = re.sub(r"(?i)entinygram", APP_NAME, body)
-                    if re.search(r"app.?name|launcher|notification.?channel|channel.?notification", key, re.I):
+                    if re.search(r"app|launcher|notification|channel", key, re.I):
                         body = re.sub(r"(?i)\bTelegram\b", APP_NAME, body)
                 return match.group(1) + body + "</string>"
 
             updated = STRING_RE.sub(string_value, updated)
     updated = COLOR_RE.sub(lambda match: COLORS[match.group(0).upper()], updated)
     updated = ARGB_RE.sub(
-        lambda match: "0XFF00C853" if match.group(0).startswith("0X") else "0xff00c853",
+        lambda match: ("0X" if match.group(0)[1] == "X" else "0x") + "FF00C853",
         updated,
     )
     if updated != text:
@@ -224,7 +227,7 @@ def update_icons(repo: Path, source: Path, convert: list[str], identify: list[st
             root = ET.parse(path).getroot()
             if not root.tag.endswith("adaptive-icon"):
                 continue
-            for name in DRAWABLE_RE.findall(path.read_text(encoding="utf-8")):
+            for name in ADAPTIVE_REFERENCE_RE.findall(path.read_text(encoding="utf-8")):
                 if not any(
                     (directory / f"{name}.{ext}").is_file()
                     for directory in [res / "drawable", *res.glob("drawable-*")]
