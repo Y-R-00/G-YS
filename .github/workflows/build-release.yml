@@ -1,0 +1,31 @@
+name: Build and Release APK
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Setup dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y stgit
+          curl -fsSL https://bun.sh/install | bash
+          echo "$HOME/.bun/bin" >> $GITHUB_PATH
+      - name: Build APK
+        run: |
+          cargo entiny setup --ci
+          cargo entiny build-apk --abi arm64-v8a
+      - name: Upload APK to Release
+        uses: softprops/action-gh-release@v1
+        with:
+          files: out/b/worktree/TMessagesProj_App/build/outputs/apk/**/*.apk
+          tag_name: v${{ github.run_number }}
+          generate_release_notes: true
