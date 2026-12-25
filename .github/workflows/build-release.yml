@@ -1,31 +1,76 @@
 name: Build and Release APK
+
 on:
-  push:
-    branches: [ main, master ]
   workflow_dispatch:
+  push:
+    branches: [ main ]
+
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
         with:
           java-version: '21'
           distribution: 'temurin'
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Setup dependencies
-        run: |
+
+      - name: Setup Android SDK & NDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platforms;android-36 build-tools;36.0.0 ndk;27.2.12479018 cmake;3.31.6'
+
+      - name: Setup Rust & Dependencies
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - run: |
           sudo apt-get update
-          sudo apt-get install -y stgit
+          sudo apt-get install -y stgit ninja-build
           curl -fsSL https://bun.sh/install | bash
           echo "$HOME/.bun/bin" >> $GITHUB_PATH
-      - name: Build APK
+
+      - name: Prepare entinyGram
+        env:
+          API_ID: ${{ secrets.API_ID }}
+          API_HASH: ${{ secrets.API_HASH }}
         run: |
-          cargo entiny setup --ci
+          cargo entiny setup
+
+      - name: Apply Custom Name & Icon to Worktree
+        run: |
+          wget -q -O /tmp/telegram.png "https://i.postimg.cc/kXxckcR6/telegram.png"
+          # تغيير الاسم في strings.xml
+          find worktree -name "strings.xml" -exec sed -i 's|<string name="AppName">[^<]*</string>|<string name="AppName">𝙶–𝚈𝚂</string>|g; s|<string name="app_name">[^<]*</string>|<string name="app_name">𝙶–𝚈𝚂</string>|g' {} +
+          # استبدال الأيقونات في كل المقاسات
+          for d in $(find worktree -type d -name "mipmap-*"); do
+            cp /tmp/telegram.png "$d/ic_launcher.png" 2>/dev/null || true
+            cp /tmp/telegram.png "$d/ic_launcher_round.png" 2>/dev/null || true
+            cp /tmp/telegram.png "$d/ic_launcher_foreground.png" 2>/dev/null || true
+          done
+
+      - name: Decode Keystore
+        run: echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > release.keystore
+
+      - name: Build & Sign APK
+        env:
+          KEYSTORE_PATH: ${{ github.workspace }}/release.keystore
+          KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          STORE_PASS: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          KEY_PASS: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
           cargo entiny build-apk --abi arm64-v8a
-      - name: Upload APK to Release
-        uses: softprops/action-gh-release@v1
+          APK=$(find worktree -name "*.apk" | head -n 1)
+          BT=$(ls $ANDROID_HOME/build-tools/*/apksigner | sort -V | tail -n 1)
+          $BT sign --ks release.keystore --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass pass:"$STORE_PASS" --key-pass pass:"$KEY_PASS" \
+            --out app-release.apk "$APK"
+
+      - name: Upload to Releases
+        uses: softprops/action-gh-release@v2
         with:
-          files: out/b/worktree/TMessagesProj_App/build/outputs/apk/**/*.apk
-          tag_name: v${{ github.run_number }}
+          tag_name: v1.0.${{ github.run_number }}
+          files: app-release.apk
           generate_release_notes: true
