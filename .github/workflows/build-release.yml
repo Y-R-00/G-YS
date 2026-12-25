@@ -1,15 +1,19 @@
-name: Build and Release APK
+name: Build Sign and Release G-YS APK
 
 on:
   workflow_dispatch:
   push:
-    branches: [ main ]
+    branches: [ main, master ]
+
+permissions:
+  contents: write
 
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
       - name: Set up JDK 21
         uses: actions/setup-java@v4
@@ -17,60 +21,116 @@ jobs:
           java-version: '21'
           distribution: 'temurin'
 
-      - name: Setup Android SDK & NDK
+      - name: Setup Android SDK
         uses: android-actions/setup-android@v3
-        with:
-          packages: 'platforms;android-36 build-tools;36.0.0 ndk;27.2.12479018 cmake;3.31.6'
 
-      - name: Setup Rust & Dependencies
+      - name: Install Android SDK NDK CMake
+        run: |
+          yes | sdkmanager --licenses || true
+          sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018" "cmake;3.31.6" || \
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018" "cmake;3.31.6"
+
+      - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
-      - run: |
+
+      - name: Install system packages
+        run: |
           sudo apt-get update
-          sudo apt-get install -y stgit ninja-build
+          sudo apt-get install -y stgit ninja-build imagemagick python3 git curl unzip
           curl -fsSL https://bun.sh/install | bash
           echo "$HOME/.bun/bin" >> $GITHUB_PATH
 
-      - name: Prepare entinyGram
+      - name: Setup entinyGram
         env:
           API_ID: ${{ secrets.API_ID }}
           API_HASH: ${{ secrets.API_HASH }}
+          TELEGRAM_APP_ID: ${{ secrets.API_ID }}
+          TELEGRAM_APP_HASH: ${{ secrets.API_HASH }}
         run: |
-          cargo entiny setup
+          cargo entiny setup || cargo entiny setup --ci
 
-      - name: Apply Custom Name & Icon to Worktree
+      - name: Rebrand App Name Icons and Visual Identity
         run: |
-          wget -q -O /tmp/telegram.png "https://i.postimg.cc/kXxckcR6/telegram.png"
-          # تغيير الاسم في strings.xml
-          find worktree -name "strings.xml" -exec sed -i 's|<string name="AppName">[^<]*</string>|<string name="AppName">𝙶–𝚈𝚂</string>|g; s|<string name="app_name">[^<]*</string>|<string name="app_name">𝙶–𝚈𝚂</string>|g' {} +
-          # استبدال الأيقونات في كل المقاسات
-          for d in $(find worktree -type d -name "mipmap-*"); do
-            cp /tmp/telegram.png "$d/ic_launcher.png" 2>/dev/null || true
-            cp /tmp/telegram.png "$d/ic_launcher_round.png" 2>/dev/null || true
-            cp /tmp/telegram.png "$d/ic_launcher_foreground.png" 2>/dev/null || true
-          done
+          curl -fsSL "https://i.postimg.cc/kXxckcR6/telegram.png" -o /tmp/telegram.png
+          python3 - << 'PY'
+          import os, re, subprocess, pathlib
+
+          APP_NAME = "\U0001D676\u2013\U0001D688\u0001D682" # placeholder fixed below
+          APP_NAME = "\U0001D676\u2013\U0001D688\U0001D682"
+          APP_NAME = chr(0x1D676) + chr(0x2013) + chr(0x1D688) + chr(0x1D682)
+
+          for root, dirs, files in os.walk("."):
+              if not root.startswith("./worktree") and root != "worktree":
+                  continue
+              for fn in files:
+                  if fn == "strings.xml":
+                      p = os.path.join(root, fn)
+                      try:
+                          txt = open(p, encoding="utf-8", errors="ignore").read()
+                          new = re.sub(r'(<string name="(?:AppName|app_name|appName)"[^>]*>)[^<]*(</string>)', r'\g<1>' + APP_NAME + r'\g<2>', txt)
+                          new = new.replace("entinyGram", APP_NAME)
+                          if new != txt:
+                              open(p, "w", encoding="utf-8").write(new)
+                      except Exception as e:
+                          print("strings err", p, e)
+                  if fn == "AndroidManifest.xml":
+                      p = os.path.join(root, fn)
+                      try:
+                          txt = open(p, encoding="utf-8", errors="ignore").read()
+                          new = re.sub(r'android:label="[^"]*"', 'android:label="' + APP_NAME + '"', txt)
+                          if new != txt:
+                              open(p, "w", encoding="utf-8").write(new)
+                      except Exception as e:
+                          print("manifest err", p, e)
+
+          sizes = {"mdpi":(48,108),"hdpi":(72,162),"xhdpi":(96,216),"xxhdpi":(144,324),"xxxhdpi":(192,432)}
+          for root, dirs, files in os.walk("worktree"):
+              base = os.path.basename(root)
+              if base.startswith("mipmap-") and base[7:] in sizes:
+                  s_icon, s_fg = sizes[base[7:]]
+                  for name, sz in [("ic_launcher.png", s_icon), ("ic_launcher_round.png", s_icon), ("ic_launcher_foreground.png", s_fg)]:
+                      subprocess.run(["magick", "/tmp/telegram.png", "-resize", f"{sz}x{sz}", os.path.join(root, name)], check=False)
+
+          for root, dirs, files in os.walk("worktree"):
+              for fn in files:
+                  if fn.endswith((".xml", ".java", ".kt", ".gradle", ".gradle.kts")):
+                      p = os.path.join(root, fn)
+                      try:
+                          txt = open(p, encoding="utf-8", errors="ignore").read()
+                          new = txt.replace("#0088cc", "#00C853").replace("#3390ec", "#00C853").replace("0xff0088cc", "0xff00C853")
+                          if new != txt:
+                              open(p, "w", encoding="utf-8").write(new)
+                      except Exception:
+                          pass
+          print("Rebrand done")
+          PY
 
       - name: Decode Keystore
-        run: echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > release.keystore
+        run: |
+          echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > "$GITHUB_WORKSPACE/release.keystore"
 
-      - name: Build & Sign APK
+      - name: Build APK
         env:
           KEYSTORE_PATH: ${{ github.workspace }}/release.keystore
           KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
           STORE_PASS: ${{ secrets.RELEASE_STORE_PASSWORD }}
           KEY_PASS: ${{ secrets.RELEASE_KEY_PASSWORD }}
         run: |
-          cargo entiny build-apk --abi arm64-v8a
-          APK=$(find worktree -name "*.apk" | head -n 1)
-          BT=$(ls $ANDROID_HOME/build-tools/*/apksigner | sort -V | tail -n 1)
-          $BT sign --ks release.keystore --ks-key-alias "$KEY_ALIAS" \
-            --ks-pass pass:"$STORE_PASS" --key-pass pass:"$KEY_PASS" \
-            --out app-release.apk "$APK"
+          cargo entiny build-apk --abi arm64-v8a || cargo entiny build --abi arm64-v8a || true
+          APK=$(find worktree -name "*.apk" -type f | grep -viE "unsigned|debug" | head -n 1)
+          if [ -z "$APK" ]; then APK=$(find worktree -name "*.apk" -type f | head -n 1); fi
+          if [ -z "$APK" ]; then echo "No APK found"; exit 1; fi
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+          "$BT/zipalign" -f -p 4 "$APK" aligned.apk || cp "$APK" aligned.apk
+          "$BT/apksigner" sign --ks release.keystore --ks-key-alias "$KEY_ALIAS" --ks-pass pass:"$STORE_PASS" --key-pass pass:"$KEY_PASS" --out app-release.apk aligned.apk
+          "$BT/apksigner" verify --verbose app-release.apk
 
-      - name: Upload to Releases
+      - name: Upload to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v1.0.${{ github.run_number }}
+          name: G-YS v1.0.${{ github.run_number }}
           files: app-release.apk
           generate_release_notes: true
