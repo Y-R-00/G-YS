@@ -43,13 +43,17 @@ jobs:
           curl -fsSL https://bun.sh/install | bash
           echo "$HOME/.bun/bin" >> $GITHUB_PATH
 
-      - name: Setup entinyGram
+      - name: Setup entinyGram (clone engine first)
         env:
           API_ID: ${{ secrets.API_ID }}
           API_HASH: ${{ secrets.API_HASH }}
           TELEGRAM_APP_ID: ${{ secrets.API_ID }}
           TELEGRAM_APP_HASH: ${{ secrets.API_HASH }}
-        run: cargo entiny setup || cargo entiny setup --ci
+        run: |
+          # استنساخ مستودع المحرك المطلوب
+          git clone https://github.com/entinyGram/engine.git engine
+          # تشغيل التحضير
+          cargo entiny setup || cargo entiny setup --ci
 
       - name: Rebrand Name Icons Colors
         run: |
